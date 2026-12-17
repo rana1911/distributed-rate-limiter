@@ -16,7 +16,7 @@ services:
       REDIS_HOST: redis
       PORT: "3000"
       INSTANCE_ID: rate-limiter-1
-      DASHBOARD_ORIGIN: https://rateforge-dashboard-std17.vercel.app
+      DASHBOARD_ORIGIN: https://distributed-rate-limiter-beta.vercel.app
     expose:
       - "3000"
     depends_on:
@@ -30,7 +30,7 @@ services:
       REDIS_HOST: redis
       PORT: "3000"
       INSTANCE_ID: rate-limiter-2
-      DASHBOARD_ORIGIN: https://rateforge-dashboard-std17.vercel.app
+      DASHBOARD_ORIGIN: https://distributed-rate-limiter-beta.vercel.app
     expose:
       - "3000"
     depends_on:
