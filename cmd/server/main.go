@@ -55,6 +55,7 @@ func main() {
 		KeyFn:            keyFn,
 		Capacity:         20,
 		RefillRatePerSec: 5,
+		OnCheck:          registry.observeCheck("/api/bursty", string(middleware.TokenBucket)),
 	})
 	mux.Handle("/api/bursty", registry.track(
 		"/api/bursty",
@@ -70,6 +71,7 @@ func main() {
 		KeyFn:    keyFn,
 		WindowMs: 10_000,
 		Limit:    10,
+		OnCheck:  registry.observeCheck("/api/strict", string(middleware.SlidingWindow)),
 	})
 	mux.Handle("/api/strict", registry.track(
 		"/api/strict",

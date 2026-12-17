@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +17,9 @@ type endpointCounters struct {
 	allowedRequests  atomic.Uint64
 	rejectedRequests atomic.Uint64
 	totalLatencyNs   atomic.Uint64
+	failOpenRequests atomic.Uint64
+	latency          *histogram // whole request
+	limiterCheck     *histogram // only the Redis rate-limit check
 }
 
 type endpointMetric struct {
@@ -25,6 +30,10 @@ type endpointMetric struct {
 	RejectedRequests uint64  `json:"rejected_requests"`
 	TotalLatencyNs   uint64  `json:"total_latency_ns"`
 	AverageLatencyMs float64 `json:"average_latency_ms"`
+
+	FailOpenRequests uint64            `json:"fail_open_requests"`
+	LatencyHistogram histogramSnapshot `json:"latency_histogram"`
+	LimiterHistogram histogramSnapshot `json:"limiter_histogram"`
 }
 
 type metricsSnapshot struct {
@@ -59,15 +68,35 @@ func newMetricsRegistry(instanceID string) *metricsRegistry {
 	}
 }
 
-func (m *metricsRegistry) track(route, algorithm string, next http.Handler) http.Handler {
+// countersFor returns the counters for a route, creating them on first use.
+func (m *metricsRegistry) countersFor(route, algorithm string) *endpointCounters {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	counters, ok := m.endpoints[route]
 	if !ok {
-		counters = &endpointCounters{}
+		counters = &endpointCounters{latency: newHistogram(), limiterCheck: newHistogram()}
 		m.endpoints[route] = counters
 		m.labels[route] = endpointMetric{Route: route, Algorithm: algorithm}
 	}
-	m.mu.Unlock()
+	return counters
+}
+
+// observeCheck returns a callback for middleware.Config.OnCheck. It records how
+// long the Redis check took, or counts a fail-open request if Redis failed.
+func (m *metricsRegistry) observeCheck(route, algorithm string) func(time.Duration, error) {
+	counters := m.countersFor(route, algorithm)
+	return func(d time.Duration, err error) {
+		switch {
+		case err == nil:
+			counters.limiterCheck.observe(d)
+		case !errors.Is(err, context.Canceled): // canceled = the client left
+			counters.failOpenRequests.Add(1)
+		}
+	}
+}
+
+func (m *metricsRegistry) track(route, algorithm string, next http.Handler) http.Handler {
+	counters := m.countersFor(route, algorithm)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
@@ -80,7 +109,9 @@ func (m *metricsRegistry) track(route, algorithm string, next http.Handler) http
 		} else {
 			counters.allowedRequests.Add(1)
 		}
-		counters.totalLatencyNs.Add(uint64(time.Since(started).Nanoseconds()))
+		elapsed := time.Since(started)
+		counters.totalLatencyNs.Add(uint64(elapsed.Nanoseconds()))
+		counters.latency.observe(elapsed)
 	})
 }
 
@@ -113,6 +144,9 @@ func (m *metricsRegistry) snapshot() metricsSnapshot {
 		metric.AllowedRequests = counters.allowedRequests.Load()
 		metric.RejectedRequests = counters.rejectedRequests.Load()
 		metric.TotalLatencyNs = counters.totalLatencyNs.Load()
+		metric.FailOpenRequests = counters.failOpenRequests.Load()
+		metric.LatencyHistogram = counters.latency.snapshot()
+		metric.LimiterHistogram = counters.limiterCheck.snapshot()
 		if metric.TotalRequests > 0 {
 			metric.AverageLatencyMs = float64(metric.TotalLatencyNs) /
 				float64(metric.TotalRequests) / 1_000_000

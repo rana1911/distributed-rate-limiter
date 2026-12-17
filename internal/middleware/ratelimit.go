@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -38,6 +39,10 @@ type Config struct {
 	// Sliding window settings
 	WindowMs int64
 	Limit    float64
+
+	// OnCheck, if set, is told how long each Redis check took and whether it
+	// failed. Used for metrics.
+	OnCheck func(took time.Duration, err error)
 }
 
 // RateLimit returns a net/http middleware -- a function that wraps a
@@ -51,6 +56,11 @@ func RateLimit(rdb *redis.Client, cfg Config) func(http.Handler) http.Handler {
 		keyFn = func(r *http.Request) string { return r.RemoteAddr }
 	}
 
+	onCheck := cfg.OnCheck
+	if onCheck == nil {
+		onCheck = func(time.Duration, error) {}
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			clientKey := "rl:" + string(cfg.Strategy) + ":" + keyFn(r)
@@ -59,12 +69,14 @@ func RateLimit(rdb *redis.Client, cfg Config) func(http.Handler) http.Handler {
 			var allowed bool
 			var remainingHeader string
 
+			checkStarted := time.Now()
 			switch cfg.Strategy {
 			case TokenBucket:
 				res, err := limiter.CheckTokenBucket(ctx, rdb, clientKey, limiter.TokenBucketOptions{
 					Capacity:         cfg.Capacity,
 					RefillRatePerSec: cfg.RefillRatePerSec,
 				})
+				onCheck(time.Since(checkStarted), err)
 				if err != nil {
 					// Fail open: a Redis hiccup shouldn't take the whole
 					// API down. Same tradeoff discussion as the Node
@@ -81,6 +93,7 @@ func RateLimit(rdb *redis.Client, cfg Config) func(http.Handler) http.Handler {
 					WindowMs: cfg.WindowMs,
 					Limit:    cfg.Limit,
 				})
+				onCheck(time.Since(checkStarted), err)
 				if err != nil {
 					log.Printf("[rateLimit] backend error, failing open: %v", err)
 					next.ServeHTTP(w, r)
