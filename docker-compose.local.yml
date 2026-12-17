@@ -1,0 +1,15 @@
+# Local overrides: opens the load balancer on port 3000 and lets a dashboard
+# on localhost:5173 read the metrics. Run without Caddy, which is only needed
+# for HTTPS on the public server:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build redis app1 app2 nginx
+services:
+  app1:
+    environment:
+      DASHBOARD_ORIGIN: http://localhost:5173
+  app2:
+    environment:
+      DASHBOARD_ORIGIN: http://localhost:5173
+  nginx:
+    ports:
+      - "3000:80"
