@@ -35,7 +35,11 @@ if tokens == nil then
   timestamp = now
 end
 
-local elapsedSec = math.max(0, (now - timestamp) / 1000)
+-- Timestamps come from the app servers, so they can arrive out of order.
+-- Never move the bucket's clock backwards, or that time is refilled twice.
+now = math.max(now, timestamp)
+
+local elapsedSec = (now - timestamp) / 1000
 tokens = math.min(capacity, tokens + elapsedSec * refillRate)
 
 local allowed = 0
