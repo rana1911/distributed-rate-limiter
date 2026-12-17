@@ -51,7 +51,7 @@ Docker Compose starts the complete demo stack:
 
 | Service | URL | Purpose |
 |---|---|---|
-| React dashboard | <http://localhost:5173> | Live metrics, chart, endpoint breakdown, and traffic buttons |
+| React dashboard | <http://localhost:5173> | Live traffic flow, response times, and test buttons |
 | Nginx load balancer | <http://localhost:3000> | Sends API traffic to either Go instance |
 | Go instance 1 | <http://localhost:3001> | Direct API and `/metrics` access |
 | Go instance 2 | <http://localhost:3002> | Direct API and `/metrics` access |
@@ -59,11 +59,17 @@ Docker Compose starts the complete demo stack:
 
 ### RateForge dashboard
 
-The dashboard is a React application built with Vite and Recharts. It polls
-both Go instances every three seconds and displays combined request totals,
-allowed and rejected requests, weighted average latency, recent request volume,
-per-instance health, and metrics by route and algorithm. The **Test token
-bucket** and **Test sliding window** buttons send requests through Nginx.
+The dashboard is a React application built with Vite. It polls both Go instances
+every three seconds and draws traffic as a flow: requests split across the
+instances, pass the Redis check, and come out allowed or limited. The thickness
+of each stream is its share of requests. If Redis goes down, the flow shows
+requests being let through unchecked (fail-open).
+
+Below that it shows the spread of response times with p50 and p99, requests per
+second over the last two minutes, and totals per endpoint. Response times are
+measured inside the Go server, so the load tester reports higher numbers. The
+**Send 30** buttons send real requests through Nginx and show what happened to
+each one.
 
 The API routes are:
 

@@ -1,22 +1,42 @@
-import { useEffect, useMemo, useState } from "react";
-import MetricCard from "./components/MetricCard.jsx";
+import { useEffect, useState } from "react";
+import LatencyChart from "./components/LatencyChart.jsx";
 import RequestChart from "./components/RequestChart.jsx";
-import { API_URL, combineMetrics, fetchMetrics, METRICS_URLS } from "./api.js";
+import TrafficFlow from "./components/TrafficFlow.jsx";
+import TryIt from "./components/TryIt.jsx";
+import { difference, fetchMetrics, METRICS_URLS, percentileMs, summarize } from "./api.js";
+import { formatCount, formatMs } from "./format.js";
 
 const POLL_INTERVAL_MS = 3000;
+const HISTORY_LENGTH = 40; // two minutes
+const KEEP_SHOWING_MS = 15_000; // how long the last traffic stays on screen
+const SHOW_RATE_FROM = 100; // below this many per second, plain counts read better
+
+const RULES = {
+  "token-bucket": "Token bucket",
+  "sliding-window": "Sliding window",
+};
+
+// Turns the counts in a summary into counts per second.
+function toRates(summary, seconds) {
+  const rate = { ...summary };
+  for (const field of ["total", "allowed", "limited", "unchecked"]) {
+    rate[field] = summary[field] / seconds;
+  }
+  rate.servers = summary.servers.map((s) => ({ ...s, total: s.total / seconds }));
+  return rate;
+}
 
 function App() {
-  const [instances, setInstances] = useState(() =>
-    METRICS_URLS.map((url) => ({ url, metrics: null, error: null })),
-  );
+  const [totals, setTotals] = useState(null); // since the servers started
+  const [recent, setRecent] = useState(null); // last poll that had traffic
   const [history, setHistory] = useState([]);
-  const [lastUpdated, setLastUpdated] = useState(null);
-  const [requesting, setRequesting] = useState("");
-  const [requestResult, setRequestResult] = useState("");
+  const [errors, setErrors] = useState([]);
+  const [now, setNow] = useState(0);
 
   useEffect(() => {
     let active = true;
     let timer;
+    let previous = null;
     const controller = new AbortController();
 
     async function refresh() {
@@ -25,20 +45,37 @@ function App() {
       );
       if (!active) return;
 
-      setInstances((previous) => {
-        const previousByURL = new Map(previous.map((instance) => [instance.url, instance]));
-        return results.map((result, index) => {
-          const url = METRICS_URLS[index];
-          if (result.status === "fulfilled") {
-            return { url, metrics: result.value, error: null };
-          }
-          return {
-            ...(previousByURL.get(url) ?? { url, metrics: null }),
-            error: result.reason?.message ?? "Unable to reach the metrics endpoint",
-          };
-        });
+      const time = performance.now();
+      const byURL = new Map();
+      const failures = [];
+      results.forEach((result, i) => {
+        if (result.status === "fulfilled") byURL.set(METRICS_URLS[i], result.value);
+        else failures.push({ url: METRICS_URLS[i], reason: result.reason?.message });
       });
-      setLastUpdated(new Date());
+
+      setNow(time);
+      setErrors(failures);
+      setTotals(byURL.size > 0 ? summarize([...byURL.values()]) : null);
+
+      if (previous) {
+        const changes = [...byURL]
+          .map(([url, metrics]) => difference(metrics, previous.byURL.get(url)))
+          .filter(Boolean);
+        const counts = summarize(changes);
+        const rates = toRates(counts, (time - previous.time) / 1000);
+        const perSecond = rates.total >= SHOW_RATE_FROM;
+        if (counts.total > 0) setRecent({ ...(perSecond ? rates : counts), perSecond, time });
+        setHistory((old) => [
+          ...old.slice(1 - HISTORY_LENGTH),
+          {
+            time: new Date().toLocaleTimeString(),
+            allowed: rates.allowed,
+            limited: rates.limited,
+            unchecked: rates.unchecked,
+          },
+        ]);
+      }
+      previous = { time, byURL };
       timer = window.setTimeout(refresh, POLL_INTERVAL_MS);
     }
 
@@ -50,242 +87,120 @@ function App() {
     };
   }, []);
 
-  const metrics = useMemo(() => combineMetrics(instances), [instances]);
+  const showRecent = recent !== null && now - recent.time < KEEP_SHOWING_MS;
+  const moving = showRecent && recent.time === now;
+  const shown = showRecent ? recent : totals;
+  const redisDown = showRecent && recent.unchecked > 0;
+  const peak = Math.max(0, ...history.map((h) => h.allowed + h.limited + h.unchecked));
 
-  useEffect(() => {
-    if (metrics.onlineInstances === 0) return;
-    setHistory((previous) => [
-      ...previous.slice(-19),
-      {
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-        requests: metrics.totalRequests,
-      },
-    ]);
-  }, [instances, metrics.onlineInstances, metrics.totalRequests]);
-
-  async function sendTestRequest(endpoint) {
-    setRequesting(endpoint);
-    setRequestResult("");
-    try {
-      const response = await fetch(`${API_URL}/api/${endpoint}`);
-      const message =
-        response.status === 429
-          ? `${endpoint}: rate limited (429)`
-          : `${endpoint}: request accepted (${response.status})`;
-      setRequestResult(message);
-    } catch (error) {
-      setRequestResult(`Request failed: ${error.message}`);
-    } finally {
-      setRequesting("");
-    }
+  let headline = "Connecting to the servers";
+  let detail = "";
+  if (shown && redisDown) {
+    headline = "Redis is down, so requests go through unchecked";
+    detail = "The limiter chooses staying available over enforcing limits until Redis is back.";
+  } else if (shown && showRecent) {
+    headline = shown.perSecond
+      ? `${formatCount(shown.allowed)} of ${formatCount(shown.total)} requests per second get through`
+      : `${shown.allowed} of ${shown.total} requests got through`;
+    detail = moving ? "Live, updated every 3 seconds." : "From the last few seconds of traffic.";
+  } else if (shown && shown.total === 0) {
+    headline = "Ready for traffic";
+    detail = "Send some requests below and watch where they go.";
+  } else if (shown) {
+    headline = "No traffic right now";
+    detail = `Showing all ${shown.total.toLocaleString()} requests since the servers started.`;
+  } else if (errors.length > 0) {
+    headline = "Can't reach the servers";
+    detail = "Check that they are running and that DASHBOARD_ORIGIN matches this page's address.";
   }
 
-  const hasLoadedMetrics = metrics.onlineInstances > 0;
-  const allInstancesOffline = metrics.onlineInstances === 0;
-  const hasOfflineInstance = instances.some((instance) => instance.error);
-
   return (
-    <main className="page-shell">
-      <header className="topbar">
-        <a className="brand" href="#" aria-label="RateForge dashboard home">
-          <span className="brand-mark">R</span>
-          <span>RateForge</span>
-        </a>
-        <div className="live-status">
-          <span className={`status-dot ${allInstancesOffline ? "offline" : ""}`} />
-          {allInstancesOffline
-            ? "No instances connected"
-            : `${metrics.onlineInstances} of ${instances.length} instances online`}
+    <>
+      <header className={`hero ${redisDown ? "redis-down" : ""}`}>
+        <div className="wrap">
+          <div className="topbar">
+            <span className="brand">RateForge</span>
+            <span>Distributed rate limiter</span>
+          </div>
+          <h1>{headline}</h1>
+          <p className="detail">{detail}</p>
+          {errors.map((error) => (
+            <p className="server-error" key={error.url}>
+              No metrics from {error.url} ({error.reason ?? "unreachable"})
+            </p>
+          ))}
+          {shown && <TrafficFlow summary={shown} perSecond={Boolean(shown.perSecond)} moving={moving} />}
         </div>
       </header>
 
-      <section className="intro">
-        <div>
-          <p className="eyebrow">DISTRIBUTED RATE LIMITER</p>
-          <h1>Traffic overview</h1>
-          <p className="subheading">
-            Live request activity across your RateForge instances.
-          </p>
-        </div>
-        <div className="updated">
-          <span className="pulse" />
-          Auto-refresh · 3 seconds
-          <span className="updated-time">
-            {lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString()}` : "Connecting…"}
-          </span>
-        </div>
-      </section>
+      <main className="wrap">
+        <TryIt />
 
-      {allInstancesOffline && (
-        <div className="alert error-alert" role="alert">
-          <strong>Metrics unavailable.</strong> Check that both Go instances are running
-          and reachable on ports 3001 and 3002.
-          {instances.map(
-            (instance) =>
-              instance.error && (
-                <div className="instance-error" key={instance.url}>
-                  {instance.url}: {instance.error}
-                </div>
-              ),
-          )}
-        </div>
-      )}
-      {hasOfflineInstance && hasLoadedMetrics && (
-        <div className="alert warning-alert" role="status">
-          Some instance metrics could not be refreshed. Their last snapshots remain
-          visible per instance but are excluded from the aggregate.
-        </div>
-      )}
+        {shown && (
+          <>
+            <div className="charts">
+              <section>
+                <h2>
+                  {shown.p50 === null
+                    ? "Response time"
+                    : `Half finish in ${formatMs(shown.p50)}, 99% in ${formatMs(shown.p99)}`}
+                </h2>
+                <p className="note">
+                  Time inside the server, {showRecent ? "latest traffic" : "since the servers started"}.
+                </p>
+                <LatencyChart histogram={shown.latency} p50={shown.p50} p99={shown.p99} />
+              </section>
 
-      {hasLoadedMetrics && (
-        <>
-          <section className="metric-grid" aria-label="Aggregated rate-limit metrics">
-            <MetricCard
-              label="Total requests"
-              value={metrics.totalRequests.toLocaleString()}
-              detail={`Across ${metrics.onlineInstances} live instance${metrics.onlineInstances === 1 ? "" : "s"}`}
-            />
-            <MetricCard
-              label="Allowed"
-              value={metrics.allowedRequests.toLocaleString()}
-              detail="Requests passed by the limiter"
-              tone="green"
-            />
-            <MetricCard
-              label="Rate limited"
-              value={metrics.rejectedRequests.toLocaleString()}
-              detail="Requests rejected with HTTP 429"
-              tone="orange"
-            />
-            <MetricCard
-              label="Average latency"
-              value={`${metrics.averageLatencyMs.toFixed(2)} ms`}
-              detail="Weighted across all observed requests"
-              tone="purple"
-            />
-          </section>
-
-          <section className="panel traffic-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Request volume</h2>
-                <p>Cumulative requests · last 20 samples</p>
-              </div>
-              <span className="legend"><i /> Total requests</span>
-            </div>
-            {history.length > 1 ? (
-              <RequestChart data={history} />
-            ) : (
-              <div className="chart-empty">Waiting for another metrics sample…</div>
-            )}
-          </section>
-
-          <section className="lower-grid">
-            <div className="panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Instances</h2>
-                  <p>Metrics are local to each Go process</p>
-                </div>
-              </div>
-              <div className="instance-list">
-                {instances.map((instance, index) => (
-                  <article className="instance-row" key={instance.url}>
-                    <span className={`status-dot ${instance.error ? "offline" : ""}`} />
-                    <div className="instance-info">
-                      <strong>
-                        {instance.metrics?.instance_id ?? `RateForge ${index + 1}`}
-                      </strong>
-                      <span>{instance.url}</span>
-                      {instance.error && <span className="instance-error">{instance.error}</span>}
-                    </div>
-                    <div className="instance-count">
-                      {instance.metrics
-                        ? `${instance.metrics.total_requests.toLocaleString()} req`
-                        : "—"}
-                    </div>
-                  </article>
-                ))}
-              </div>
+              <section>
+                <h2>
+                  {peak > 0
+                    ? `Peaked at ${formatCount(peak)} requests per second`
+                    : "Requests per second"}
+                </h2>
+                <p className="note">Last two minutes.</p>
+                {peak > 0 ? (
+                  <RequestChart data={history} />
+                ) : (
+                  <p className="chart-empty">Traffic will appear here as it arrives.</p>
+                )}
+              </section>
             </div>
 
-            <div className="panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Generate traffic</h2>
-                  <p>Send a test request through the load balancer</p>
-                </div>
-              </div>
-              <div className="test-actions">
-                <button
-                  type="button"
-                  onClick={() => sendTestRequest("bursty")}
-                  disabled={Boolean(requesting)}
-                >
-                  {requesting === "bursty" ? "Sending…" : "Test token bucket"}
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => sendTestRequest("strict")}
-                  disabled={Boolean(requesting)}
-                >
-                  {requesting === "strict" ? "Sending…" : "Test sliding window"}
-                </button>
-              </div>
-              <p className="request-result" role="status">
-                {requestResult || "Requests are routed to either server instance."}
-              </p>
-            </div>
-          </section>
-
-          <section className="panel routes-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Endpoint breakdown</h2>
-                <p>Combined route metrics from responding instances</p>
-              </div>
-            </div>
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Endpoint</th>
-                    <th>Algorithm</th>
-                    <th>Requests</th>
-                    <th>Allowed</th>
-                    <th>Rejected</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {metrics.routes.map((route) => (
-                    <tr key={`${route.route}-${route.algorithm}`}>
-                      <td className="route-name">{route.route}</td>
-                      <td><span className="algorithm-tag">{route.algorithm}</span></td>
-                      <td>{route.total_requests.toLocaleString()}</td>
-                      <td>{route.allowed_requests.toLocaleString()}</td>
-                      <td className="rejected-cell">{route.rejected_requests.toLocaleString()}</td>
+            <section className="endpoints">
+              <h2>Since the servers started</h2>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Endpoint</th>
+                      <th>Limiter</th>
+                      <th className="number">Requests</th>
+                      <th className="number">Allowed</th>
+                      <th className="number">Limited</th>
+                      <th className="number">Unchecked</th>
+                      <th className="number">p99</th>
                     </tr>
-                  ))}
-                  {metrics.routes.length === 0 && (
-                    <tr><td className="empty-row" colSpan="5">No rate-limited requests yet.</td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </>
-      )}
-
-      <footer>
-        <span>RateForge</span>
-        <span>Rate-limit state lives in Redis · Metrics are per instance</span>
-      </footer>
-    </main>
+                  </thead>
+                  <tbody>
+                    {(totals ?? shown).routes.map((route) => (
+                      <tr key={route.route}>
+                        <td className="route">{route.route}</td>
+                        <td>{RULES[route.algorithm] ?? route.algorithm}</td>
+                        <td className="number">{route.total.toLocaleString()}</td>
+                        <td className="number">{route.allowed.toLocaleString()}</td>
+                        <td className="number">{route.limited.toLocaleString()}</td>
+                        <td className="number">{route.unchecked.toLocaleString()}</td>
+                        <td className="number">{formatMs(percentileMs(route.latency, 99))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+    </>
   );
 }
 
