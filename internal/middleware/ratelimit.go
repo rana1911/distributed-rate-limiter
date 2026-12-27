@@ -5,6 +5,7 @@
 package middleware
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strconv"
@@ -45,6 +46,49 @@ type Config struct {
 	OnCheck func(took time.Duration, err error)
 }
 
+// checkTimeout bounds how long a request waits for the Redis check.
+const checkTimeout = 50 * time.Millisecond
+
+// maxPendingChecks caps checks still running after their request gave up, so
+// a long Redis outage can't pile up goroutines without limit.
+const maxPendingChecks = 1000
+
+var pendingChecks = make(chan struct{}, maxPendingChecks)
+
+// withDeadline waits at most checkTimeout for check, then gives up and returns
+// context.DeadlineExceeded so the caller fails open. The check itself is not
+// cancelled: cancelling a Redis command mid-reply makes go-redis close the
+// connection, and under load the reconnects cause more timeouts, until the
+// limiter fails open even though Redis is healthy.
+func withDeadline[T any](check func(context.Context) (T, error)) (T, error) {
+	var zero T
+	select {
+	case pendingChecks <- struct{}{}:
+	default:
+		return zero, context.DeadlineExceeded // too many checks stuck already
+	}
+
+	type result struct {
+		v   T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-pendingChecks }()
+		v, err := check(context.Background())
+		done <- result{v, err}
+	}()
+
+	timer := time.NewTimer(checkTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-timer.C:
+		return zero, context.DeadlineExceeded
+	}
+}
+
 // RateLimit returns a net/http middleware -- a function that wraps a
 // handler and runs the rate-limit check first, exactly the same shape as
 // Express's "middleware(req, res, next)" pattern: in Go, "next" is simply
@@ -64,7 +108,6 @@ func RateLimit(rdb *redis.Client, cfg Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			clientKey := "rl:" + string(cfg.Strategy) + ":" + keyFn(r)
-			ctx := r.Context()
 
 			var allowed bool
 			var remainingHeader string
@@ -72,9 +115,11 @@ func RateLimit(rdb *redis.Client, cfg Config) func(http.Handler) http.Handler {
 			checkStarted := time.Now()
 			switch cfg.Strategy {
 			case TokenBucket:
-				res, err := limiter.CheckTokenBucket(ctx, rdb, clientKey, limiter.TokenBucketOptions{
-					Capacity:         cfg.Capacity,
-					RefillRatePerSec: cfg.RefillRatePerSec,
+				res, err := withDeadline(func(ctx context.Context) (limiter.Result, error) {
+					return limiter.CheckTokenBucket(ctx, rdb, clientKey, limiter.TokenBucketOptions{
+						Capacity:         cfg.Capacity,
+						RefillRatePerSec: cfg.RefillRatePerSec,
+					})
 				})
 				onCheck(time.Since(checkStarted), err)
 				if err != nil {
@@ -89,9 +134,11 @@ func RateLimit(rdb *redis.Client, cfg Config) func(http.Handler) http.Handler {
 				remainingHeader = strconv.FormatInt(int64(res.Remaining), 10)
 
 			case SlidingWindow:
-				res, err := limiter.CheckSlidingWindow(ctx, rdb, clientKey, limiter.SlidingWindowOptions{
-					WindowMs: cfg.WindowMs,
-					Limit:    cfg.Limit,
+				res, err := withDeadline(func(ctx context.Context) (limiter.SlidingResult, error) {
+					return limiter.CheckSlidingWindow(ctx, rdb, clientKey, limiter.SlidingWindowOptions{
+						WindowMs: cfg.WindowMs,
+						Limit:    cfg.Limit,
+					})
 				})
 				onCheck(time.Since(checkStarted), err)
 				if err != nil {
